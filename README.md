@@ -1,0 +1,89 @@
+# `blood-orderbook`
+
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money trading venues yet.
+
+**`blood-orderbook`** is a pure, deterministic, zero-capability (`caps: []`), zero-float integer-tick price-time priority Central Limit Order Book (CLOB) written in [Blood](https://github.com/anomalyco/blood).
+
+The package declares **`caps: []`** in `package.blood` and uses zero production `needs { ... }` host services — keeping the matching engine explicitly isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process` host access.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero IEEE-754 floats |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · 15/15 VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**450 cases**, 48 corpus, **1,242 edges** observed; `verify_invariants()` after every op) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**126/126** killed, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `match_100_orders`: **4.23 µs** (vs. Rust `-O3` std `HashMap` 5.68 µs, Python 127.9 µs — **30.2x faster than Python**) · `cancel_replace_100`: **6.51 µs** (vs. Rust `-O3` 8.76 µs, Python 188.8 µs — **29.0x faster than Python**) — see [bench/compare](bench/compare/README.md) |
+
+## Features (`v0.1.0`)
+
+- **Strict integer-tick price-time priority (`OrderBook`):** Highest bid / lowest ask matched first, strict FIFO within every price level via an O(1) intrusive doubly-linked arena + sorted price-level vectors (best bid/ask at the back for O(1) top-of-book access and level pop).
+- **Zero floats & overflow-safe arithmetic:** Prices (`price_ticks: u64`) and quantities (`qty: u64`) are strictly positive integers; fill notionals (`Fill.notional() -> U128`) and book-wide conservation accumulators use exact 128-bit unsigned arithmetic (`U128`), with upfront checked overflow guards so failed calls never partially mutate state.
+- **Full order types & TIF semantics:**
+  - `OrderType.Limit` and `OrderType.Market`
+  - `TimeInForce.Gtc`, `TimeInForce.Ioc`, `TimeInForce.Fok` (strict read-only pre-check — atomic `FokRejected` with zero book mutation on failure), and `TimeInForce.PostOnly` (atomic `PostOnlyRejected` with zero book mutation if the order would touch or cross the spread)
+- **Self-Trade Prevention (`StpPolicy`):** `None`, `CancelNewest`, `CancelOldest`, and `CancelBoth` whenever `maker.owner_id == taker.owner_id`, including exact FOK+STP pre-check semantics.
+- **Cancel & Modify priority rules:**
+  - `cancel_order(order_id)` unlinks in O(1) and immediately removes empty price levels.
+  - `modify_order(order_id, new_price_ticks, new_qty)` preserves exact FIFO time priority on same-price quantity reductions (and no-ops), while price changes or quantity increases cancel-replace at the back of priority and re-match if crossing.
+- **Snapshots & formal invariant checker:** `best_bid()`, `best_ask()`, `l2_snapshot(depth)`, and `verify_invariants()` proving an uncrossed spread (`best_bid < best_ask`), strict price ordering, zero empty levels, FIFO sequence monotonicity, bijective `order_index`, and exact quantity conservation (`total_placed == total_filled + total_cancelled + total_resting` and `total_filled == 2 * total_traded`).
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-orderbook@v0.1.0 --name blood_orderbook
+```
+
+## Quick Example
+
+```blood
+namespace demo
+
+pub fn run_demo() -> blood_orderbook.BookInvariants fails { blood_orderbook.Error } {
+    let book: blood_orderbook.OrderBook = blood_orderbook.OrderBook.new()
+
+    let _ = book.place_order(blood_orderbook.OrderRequest.limit(
+        1, 10, blood_orderbook.Side.Ask, 10_000, 50,
+        blood_orderbook.TimeInForce.Gtc, blood_orderbook.StpPolicy.CancelNewest,
+    ))?
+
+    let _ = book.place_order(blood_orderbook.OrderRequest.limit(
+        2, 20, blood_orderbook.Side.Bid, 10_000, 30,
+        blood_orderbook.TimeInForce.Ioc, blood_orderbook.StpPolicy.CancelNewest,
+    ))?
+
+    book.verify_invariants()?
+}
+```
+
+## Verification & Benchmarks
+
+Verified on Apple M4 Max (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and load):
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+./bench/compare/run.sh
+```
+
+| Benchmark | Sampled Median (`-O3`, Apple M4 Max) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `blood_orderbook.bench_match_100_orders` | **4,230.7 ns/iter** | 4,331.4 ns | 1.9 MiB | Fresh book + 50 resting multi-level limits + 50 crossing orders + `verify_invariants()` (checksum `729`, ~23.6M orders/sec) |
+| `blood_orderbook.bench_cancel_replace_100` | **6,510.0 ns/iter** | 6,617.6 ns | 1.9 MiB | 50 resting orders + 100 in-place qty reductions, price shifts, and cancel/replace cycles + `verify_invariants()` (checksum `2730`) |
+
+See [bench/compare/README.md](bench/compare/README.md) for the full cross-language harness comparing Blood `-O3`, Rust `-C opt-level=3`, and Python stdlib (including the `HashMap` SipHash vs. Blood `Map` fairness note).
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

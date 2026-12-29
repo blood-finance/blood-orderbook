@@ -1,0 +1,240 @@
+namespace blood_orderbook
+
+/// Book side for an order or price level.
+@derive(Copy, Eq, Hash, Show)
+pub enum Side {
+    Bid
+    Ask
+}
+
+/// Order execution style.
+@derive(Copy, Eq, Hash, Show)
+pub enum OrderType {
+    Limit
+    Market
+}
+
+/// Time-in-force semantics governing unfilled remainder and crossing behavior.
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeInForce {
+    Gtc
+    Ioc
+    Fok
+    PostOnly
+}
+
+/// Self-trade prevention policy applied when maker and taker share `owner_id`.
+@derive(Copy, Eq, Hash, Show)
+pub enum StpPolicy {
+    None
+    CancelNewest
+    CancelOldest
+    CancelBoth
+}
+
+/// Exact 128-bit unsigned integer used for overflow-safe notional (`price_ticks * qty`)
+/// and cumulative order-book quantity conservation counters.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct U128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+pub const U128_ZERO: U128 = U128 { hi: 0, lo: 0 }
+pub const U128_MAX: U128 = U128 { hi: std.u64.MAX, lo: std.u64.MAX }
+
+pub fn U128.zero() -> U128 {
+    U128_ZERO
+}
+
+pub fn U128.from_u64(v: u64) -> U128 {
+    U128 { hi: 0, lo: v }
+}
+
+pub fn U128.from_parts(hi: u64, lo: u64) -> U128 {
+    U128 { hi, lo }
+}
+
+/// Exact widening product `a * b` in 128 bits (never overflows).
+pub fn U128.mul_u64(a: u64, b: u64) -> U128 {
+    U128 {
+        hi: std.u64.mul_hi(a, b),
+        lo: a.wrapping_mul(b),
+    }
+}
+
+pub fn U128.checked_add(a: U128, b: U128) -> U128 fails { Error } {
+    let lo: u64 = a.lo.wrapping_add(b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi_mid: u64 = a.hi.checked_add(b.hi) catch { _ => fail Error.Overflow }
+    let hi: u64 = hi_mid.checked_add(carry) catch { _ => fail Error.Overflow }
+    U128 { hi, lo }
+}
+
+pub fn U128.checked_add_u64(a: U128, b: u64) -> U128 fails { Error } {
+    let lo: u64 = a.lo.wrapping_add(b)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi: u64 = a.hi.checked_add(carry) catch { _ => fail Error.Overflow }
+    U128 { hi, lo }
+}
+
+pub fn U128.checked_sub_u64(a: U128, b: u64) -> U128 fails { Error } {
+    let borrow: u64 = if a.lo < b { 1 } else { 0 }
+    let hi: u64 = a.hi.checked_sub(borrow) catch { _ => fail Error.Overflow }
+    let lo: u64 = a.lo.wrapping_sub(b)
+    U128 { hi, lo }
+}
+
+/// Incoming order placement request.
+///
+/// Prices are strictly positive integer ticks for `Limit` orders and must be `0`
+/// for `Market` orders. Quantities are strictly positive integers.
+@derive(Copy, Eq, Show)
+pub struct OrderRequest {
+    pub order_id: u64
+    pub owner_id: u64
+    pub side: Side
+    pub order_type: OrderType
+    pub tif: TimeInForce
+    pub stp: StpPolicy
+    pub price_ticks: u64
+    pub qty: u64
+}
+
+pub fn OrderRequest.limit(
+    order_id: u64,
+    owner_id: u64,
+    side: Side,
+    price_ticks: u64,
+    qty: u64,
+    tif: TimeInForce,
+    stp: StpPolicy,
+) -> OrderRequest {
+    OrderRequest {
+        order_id,
+        owner_id,
+        side,
+        order_type: OrderType.Limit,
+        tif,
+        stp,
+        price_ticks,
+        qty,
+    }
+}
+
+pub fn OrderRequest.market(
+    order_id: u64,
+    owner_id: u64,
+    side: Side,
+    qty: u64,
+    tif: TimeInForce,
+    stp: StpPolicy,
+) -> OrderRequest {
+    OrderRequest {
+        order_id,
+        owner_id,
+        side,
+        order_type: OrderType.Market,
+        tif,
+        stp,
+        price_ticks: 0,
+        qty,
+    }
+}
+
+/// An active order resting on the order book.
+@derive(Copy, Eq, Show)
+pub struct RestingOrder {
+    pub order_id: u64
+    pub owner_id: u64
+    pub side: Side
+    pub price_ticks: u64
+    pub remaining_qty: u64
+    pub original_qty: u64
+    pub seq: u64
+}
+
+/// A matched execution between a resting maker order and an incoming taker order.
+@derive(Copy, Eq, Show)
+pub struct Fill {
+    pub maker_order_id: u64
+    pub taker_order_id: u64
+    pub maker_owner_id: u64
+    pub taker_owner_id: u64
+    pub price_ticks: u64
+    pub qty: u64
+    pub seq: u64
+}
+
+/// Exact 128-bit notional value (`price_ticks * qty`) of a fill without `u64` overflow.
+pub fn Fill.notional(f: Fill) -> U128 {
+    U128.mul_u64(f.price_ticks, f.qty)
+}
+
+/// Deterministic event emitted by `place_order`, `cancel_order`, and `modify_order`.
+@derive(Copy, Eq, Show)
+pub enum BookEvent {
+    Accepted {
+        order_id: u64
+        side: Side
+        price_ticks: u64
+        qty: u64
+        seq: u64
+    }
+    Filled(Fill)
+    Cancelled {
+        order_id: u64
+        remaining_qty: u64
+    }
+    PostOnlyRejected {
+        order_id: u64
+    }
+    FokRejected {
+        order_id: u64
+    }
+    StpCancelled {
+        order_id: u64
+        remaining_qty: u64
+    }
+}
+
+/// Aggregated L2 summary for a single non-empty price level.
+@derive(Copy, Eq, Show)
+pub struct LevelSummary {
+    pub price_ticks: u64
+    pub total_qty: u64
+    pub order_count: u64
+}
+
+/// Top-of-book L2 depth snapshot (bids sorted highest-to-lowest, asks lowest-to-highest).
+@derive(Eq, Show)
+pub struct L2Snapshot {
+    pub bids: Vec<LevelSummary>
+    pub asks: Vec<LevelSummary>
+}
+
+/// Conservation and structural summary returned by `OrderBook.verify_invariants`.
+@derive(Eq, Show)
+pub struct BookInvariants {
+    pub resting_orders: u64
+    pub bid_levels: u64
+    pub ask_levels: u64
+    pub total_placed: U128
+    pub total_filled: U128
+    pub total_traded: U128
+    pub total_cancelled: U128
+    pub total_resting: U128
+}
+
+/// Recoverable domain and invariant errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    ZeroOrderId
+    DuplicateOrderId
+    ZeroQty
+    ZeroPriceOnLimit
+    InvalidPriceOnMarket
+    OrderNotFound
+    Overflow
+    InvariantViolation
+}

@@ -1,0 +1,124 @@
+namespace blood_orderbook
+
+/// Benchmarks matching 100 deterministic orders (50 passive multi-level limit orders
+/// followed by 50 crossing limit orders sweeping levels) plus full invariant verification.
+pub fn bench_match_100_orders(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let book: OrderBook = OrderBook.new()
+        let oid: u64 = 1
+
+        // 25 resting bids across 10 price levels (990..=999)
+        for i in 0..25 {
+            let price: u64 = 990 + (i % 10)
+            let qty: u64 = 10 + (i % 5) * 5
+            let owner: u64 = (i % 4) + 1
+            let r: Result<Vec<BookEvent>, Error> = try book.place_order(
+                OrderRequest.limit(oid, owner, Side.Bid, price, qty, TimeInForce.Gtc, StpPolicy.None),
+            )
+            assert r.is_ok()
+            oid += 1
+        }
+
+        // 25 resting asks across 10 price levels (1001..=1010)
+        for i in 0..25 {
+            let price: u64 = 1001 + (i % 10)
+            let qty: u64 = 10 + (i % 5) * 5
+            let owner: u64 = (i % 4) + 1
+            let r: Result<Vec<BookEvent>, Error> = try book.place_order(
+                OrderRequest.limit(oid, owner, Side.Ask, price, qty, TimeInForce.Gtc, StpPolicy.None),
+            )
+            assert r.is_ok()
+            oid += 1
+        }
+
+        // 50 alternating aggressive crossing orders sweeping levels
+        for k in 0..50 {
+            let qty: u64 = 15 + (k % 4) * 5
+            let req: OrderRequest = if (k % 2) == 0 {
+                OrderRequest.limit(oid, ((k + 1) % 4) + 1, Side.Bid, 1001 + (k % 6), qty, TimeInForce.Gtc, StpPolicy.None)
+            } else {
+                OrderRequest.limit(oid, ((k + 2) % 4) + 1, Side.Ask, 994 + (k % 6), qty, TimeInForce.Gtc, StpPolicy.None)
+            }
+            let r: Result<Vec<BookEvent>, Error> = try book.place_order(req)
+            assert r.is_ok()
+            oid += 1
+        }
+
+        let inv: Result<BookInvariants, Error> = try book.verify_invariants()
+        assert inv.is_ok()
+        if inv is .Ok(v) {
+            let chk: u64 = v.total_traded.lo + v.resting_orders
+            assert chk == 729
+            acc += chk
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks 100 cancel/replace operations (in-place qty reductions, price-shift
+/// re-matches, and cancel + re-insert cycles) over a 50-order multi-level book.
+pub fn bench_cancel_replace_100(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let book: OrderBook = OrderBook.new()
+        let next_id: u64 = 1
+        let active_bids: Vec<u64> = Vec.with_capacity(25)
+        let active_asks: Vec<u64> = Vec.with_capacity(25)
+
+        for i in 0..25 {
+            let r: Result<Vec<BookEvent>, Error> = try book.place_order(
+                OrderRequest.limit(next_id, (i % 4) + 1, Side.Bid, 980 + (i % 10), 40, TimeInForce.Gtc, StpPolicy.None),
+            )
+            assert r.is_ok()
+            active_bids.push(next_id)
+            next_id += 1
+        }
+        for i in 0..25 {
+            let r: Result<Vec<BookEvent>, Error> = try book.place_order(
+                OrderRequest.limit(next_id, (i % 4) + 1, Side.Ask, 1011 + (i % 10), 40, TimeInForce.Gtc, StpPolicy.None),
+            )
+            assert r.is_ok()
+            active_asks.push(next_id)
+            next_id += 1
+        }
+
+        for k in 0..100 {
+            let slot: u64 = k % 25
+            let mode: u64 = k % 3
+            if mode == 0 {
+                // In-place priority-preserving qty reduction on bid
+                let oid: u64 = active_bids[slot]
+                let new_qty: u64 = 35 - (k % 10)
+                let r: Result<Vec<BookEvent>, Error> = try book.modify_order(oid, 980 + (slot % 10), new_qty)
+                assert r.is_ok()
+            } else if mode == 1 {
+                // Cancel-replace price shift on ask
+                let oid: u64 = active_asks[slot]
+                let new_price: u64 = 1011 + ((slot + k) % 10)
+                let r: Result<Vec<BookEvent>, Error> = try book.modify_order(oid, new_price, 40)
+                assert r.is_ok()
+            } else {
+                // Explicit cancel + fresh passive order on bid
+                let old_id: u64 = active_bids[slot]
+                let c: Result<BookEvent, Error> = try book.cancel_order(old_id)
+                assert c.is_ok()
+                let r: Result<Vec<BookEvent>, Error> = try book.place_order(
+                    OrderRequest.limit(next_id, (k % 4) + 1, Side.Bid, 980 + (slot % 10), 40, TimeInForce.Gtc, StpPolicy.None),
+                )
+                assert r.is_ok()
+                active_bids[slot] = next_id
+                next_id += 1
+            }
+        }
+
+        let inv: Result<BookInvariants, Error> = try book.verify_invariants()
+        assert inv.is_ok()
+        if inv is .Ok(v) {
+            let chk: u64 = v.resting_orders + v.total_cancelled.lo
+            assert chk == 2730
+            acc += chk
+        }
+    }
+    acc.black_box()
+}

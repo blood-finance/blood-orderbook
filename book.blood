@@ -1,0 +1,872 @@
+namespace blood_orderbook
+
+priv const NO_NODE: u64 = std.u64.MAX
+
+@derive(Copy)
+priv struct PriceLevel {
+    price_ticks: u64
+    total_qty: u64
+    order_count: u64
+    head: u64
+    tail: u64
+}
+
+priv struct OrderNode {
+    order: RestingOrder
+    stp: StpPolicy
+    prev: u64
+    next: u64
+    alive: bool
+}
+
+/// Deterministic integer-tick price-time priority Central Limit Order Book (CLOB).
+///
+/// Guarantees:
+/// - Zero floats: prices are integer ticks (`u64`), quantities are integer lots (`u64`),
+///   and notional / cumulative conservation counters use exact 128-bit (`U128`) arithmetic.
+/// - Strict price-time priority: highest bid / lowest ask first, FIFO within each price level.
+/// - Uncrossed book (`best_bid < best_ask`), zero empty price levels, exact quantity conservation
+///   (`total_placed == total_filled + total_cancelled + total_resting`), and atomic pre-checks
+///   for `Fok` and `PostOnly` rejections.
+pub struct OrderBook {
+    /// Bid levels sorted ascending by `price_ticks` (best/highest bid at back).
+    priv bids: Vec<PriceLevel>
+    /// Ask levels sorted descending by `price_ticks` (best/lowest ask at back).
+    priv asks: Vec<PriceLevel>
+    /// Arena of resting order nodes forming O(1) FIFO doubly-linked queues per price level.
+    priv nodes: Vec<OrderNode>
+    /// Recycled node indices from filled or cancelled orders.
+    priv free_list: Vec<u64>
+    /// O(1) lookup from active `order_id` to `nodes` index.
+    priv order_index: Map<u64, u64>
+    /// All accepted order IDs ever processed by this book (prevents duplicate order IDs).
+    priv seen_ids: Set<u64>
+    /// Strictly monotonic sequence counter for fills and accepted resting orders.
+    priv next_seq: u64
+    /// Cumulative quantity placed across accepted orders.
+    priv total_placed: U128
+    /// Cumulative filled quantity across both maker and taker sides (`2 * total_traded`).
+    priv total_filled: U128
+    /// Cumulative single-sided matched volume (`sum(fill.qty)`).
+    priv total_traded: U128
+    /// Cumulative cancelled quantity (explicit cancels, IOC/Market/STP cancels, modify reductions).
+    priv total_cancelled: U128
+    /// Total quantity currently resting on the book.
+    priv total_resting: U128
+}
+
+pub fn OrderBook.new() -> OrderBook {
+    OrderBook {
+        bids: Vec.new(),
+        asks: Vec.new(),
+        nodes: Vec.new(),
+        free_list: Vec.new(),
+        order_index: Map.new(),
+        seen_ids: Set.new(),
+        next_seq: 0,
+        total_placed: U128_ZERO,
+        total_filled: U128_ZERO,
+        total_traded: U128_ZERO,
+        total_cancelled: U128_ZERO,
+        total_resting: U128_ZERO,
+    }
+}
+
+pub fn OrderBook.order_count(b: OrderBook) -> u64 {
+    b.order_index.len()
+}
+
+pub fn OrderBook.bid_level_count(b: OrderBook) -> u64 {
+    b.bids.len()
+}
+
+pub fn OrderBook.ask_level_count(b: OrderBook) -> u64 {
+    b.asks.len()
+}
+
+pub fn OrderBook.last_seq(b: OrderBook) -> u64 {
+    b.next_seq
+}
+
+pub fn OrderBook.total_placed_qty(b: OrderBook) -> U128 {
+    b.total_placed
+}
+
+pub fn OrderBook.total_filled_qty(b: OrderBook) -> U128 {
+    b.total_filled
+}
+
+pub fn OrderBook.total_traded_qty(b: OrderBook) -> U128 {
+    b.total_traded
+}
+
+pub fn OrderBook.total_cancelled_qty(b: OrderBook) -> U128 {
+    b.total_cancelled
+}
+
+pub fn OrderBook.total_resting_qty(b: OrderBook) -> U128 {
+    b.total_resting
+}
+
+pub fn OrderBook.lookup_order(b: OrderBook, order_id: u64) -> Option<RestingOrder> {
+    let .Some(idx) = b.order_index.lookup(order_id) else {
+        return .None
+    }
+    .Some(b.nodes[idx].order)
+}
+
+pub fn OrderBook.best_bid(b: OrderBook) -> Option<LevelSummary> {
+    if b.bids.is_empty() {
+        return .None
+    }
+    let lvl: PriceLevel = b.bids[b.bids.len() - 1]
+    .Some(LevelSummary {
+        price_ticks: lvl.price_ticks,
+        total_qty: lvl.total_qty,
+        order_count: lvl.order_count,
+    })
+}
+
+pub fn OrderBook.best_ask(b: OrderBook) -> Option<LevelSummary> {
+    if b.asks.is_empty() {
+        return .None
+    }
+    let lvl: PriceLevel = b.asks[b.asks.len() - 1]
+    .Some(LevelSummary {
+        price_ticks: lvl.price_ticks,
+        total_qty: lvl.total_qty,
+        order_count: lvl.order_count,
+    })
+}
+
+/// Returns top `depth` price levels on each side (bids highest-to-lowest, asks lowest-to-highest).
+pub fn OrderBook.l2_snapshot(b: OrderBook, depth: u64) -> L2Snapshot {
+    let bid_n: u64 = std.num.min(depth, b.bids.len())
+    let ask_n: u64 = std.num.min(depth, b.asks.len())
+    let out_bids: Vec<LevelSummary> = Vec.with_capacity(bid_n)
+    let out_asks: Vec<LevelSummary> = Vec.with_capacity(ask_n)
+    for i in 0..bid_n {
+        let lvl: PriceLevel = b.bids[b.bids.len() - 1 - i]
+        out_bids.push(LevelSummary {
+            price_ticks: lvl.price_ticks,
+            total_qty: lvl.total_qty,
+            order_count: lvl.order_count,
+        })
+    }
+    for i in 0..ask_n {
+        let lvl: PriceLevel = b.asks[b.asks.len() - 1 - i]
+        out_asks.push(LevelSummary {
+            price_ticks: lvl.price_ticks,
+            total_qty: lvl.total_qty,
+            order_count: lvl.order_count,
+        })
+    }
+    L2Snapshot {
+        bids: out_bids,
+        asks: out_asks,
+    }
+}
+
+/// Binary search on `bids` (ascending) or `asks` (descending).
+/// Returns `(index, found)`.
+priv fn find_level_index(levels: Vec<PriceLevel>, side: Side, price_ticks: u64) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi: u64 = levels.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let mid_price: u64 = levels[mid].price_ticks
+        let go_right: bool = match side {
+            .Bid => mid_price < price_ticks
+            .Ask => mid_price > price_ticks
+        }
+        if go_right {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let found: bool = lo < levels.len() && levels[lo].price_ticks == price_ticks
+    (lo, found)
+}
+
+priv fn price_crosses(taker_side: Side, order_type: OrderType, taker_price: u64, maker_price: u64) -> bool {
+    match order_type {
+        .Market => true
+        .Limit => match taker_side {
+            .Bid => taker_price >= maker_price
+            .Ask => taker_price <= maker_price
+        }
+    }
+}
+
+/// Checks whether a limit order would cross the current opposite best price.
+priv fn would_cross_spread(b: OrderBook, side: Side, price_ticks: u64) -> bool {
+    match side {
+        .Bid => {
+            if b.asks.is_empty() {
+                false
+            } else {
+                price_ticks >= b.asks[b.asks.len() - 1].price_ticks
+            }
+        }
+        .Ask => {
+            if b.bids.is_empty() {
+                false
+            } else {
+                price_ticks <= b.bids[b.bids.len() - 1].price_ticks
+            }
+        }
+    }
+}
+
+/// Read-only pre-check determining whether a `Fok` order can be completely filled
+/// under its `StpPolicy` without mutating the book.
+priv fn can_fully_fill(b: OrderBook, req: OrderRequest) -> bool {
+    let needed: u64 = req.qty
+    let opp_len: u64 = match req.side {
+        .Bid => b.asks.len()
+        .Ask => b.bids.len()
+    }
+    let offset: u64 = 0
+    while offset < opp_len {
+        let lvl_idx: u64 = opp_len - 1 - offset
+        let lvl: PriceLevel = match req.side {
+            .Bid => b.asks[lvl_idx]
+            .Ask => b.bids[lvl_idx]
+        }
+        if !price_crosses(req.side, req.order_type, req.price_ticks, lvl.price_ticks) {
+            break
+        }
+        let cursor: u64 = lvl.head
+        while cursor != NO_NODE {
+            let maker_owner: u64 = b.nodes[cursor].order.owner_id
+            let maker_qty: u64 = b.nodes[cursor].order.remaining_qty
+            if maker_owner == req.owner_id {
+                match req.stp {
+                    .None => {
+                        let take: u64 = std.num.min(needed, maker_qty)
+                        needed -= take
+                        if needed == 0 {
+                            return true
+                        }
+                    }
+                    .CancelOldest => {
+                        // Oldest maker will be cancelled on match; skip without filling taker.
+                    }
+                    .CancelNewest | .CancelBoth => {
+                        // Incoming taker would be cancelled before full fill.
+                        return false
+                    }
+                }
+            } else {
+                let take: u64 = std.num.min(needed, maker_qty)
+                needed -= take
+                if needed == 0 {
+                    return true
+                }
+            }
+            cursor = b.nodes[cursor].next
+        }
+        offset += 1
+    }
+    false
+}
+
+priv fn alloc_node(mut b: OrderBook, move node: OrderNode) -> u64 {
+    if b.free_list.try_pop() is .Some(idx) {
+        b.nodes[idx] = node
+        idx
+    } else {
+        let idx: u64 = b.nodes.len()
+        b.nodes.push(node)
+        idx
+    }
+}
+
+priv fn recycle_node(mut b: OrderBook, idx: u64) {
+    b.nodes[idx].alive = false
+    b.nodes[idx].prev = NO_NODE
+    b.nodes[idx].next = NO_NODE
+    b.free_list.push(idx)
+}
+
+/// Inserts a resting order at the FIFO tail of its side's price level.
+priv fn insert_resting(mut b: OrderBook, order: RestingOrder, stp: StpPolicy) fails { Error } {
+    let node_idx: u64 = alloc_node(mut b, OrderNode {
+        order,
+        stp,
+        prev: NO_NODE,
+        next: NO_NODE,
+        alive: true,
+    })
+    let res: (u64, bool) = match order.side {
+        .Bid => find_level_index(b.bids, Side.Bid, order.price_ticks)
+        .Ask => find_level_index(b.asks, Side.Ask, order.price_ticks)
+    }
+    let lvl_idx: u64 = res.0
+    let found: bool = res.1
+    if found {
+        let lvl: PriceLevel = match order.side {
+            .Bid => b.bids[lvl_idx]
+            .Ask => b.asks[lvl_idx]
+        }
+        let old_tail: u64 = lvl.tail
+        b.nodes[node_idx].prev = old_tail
+        b.nodes[old_tail].next = node_idx
+        let new_total: u64 = lvl.total_qty.checked_add(order.remaining_qty) catch { _ => fail Error.Overflow }
+        let updated: PriceLevel = PriceLevel {
+            price_ticks: lvl.price_ticks,
+            total_qty: new_total,
+            order_count: lvl.order_count + 1,
+            head: lvl.head,
+            tail: node_idx,
+        }
+        match order.side {
+            .Bid => { b.bids[lvl_idx] = updated }
+            .Ask => { b.asks[lvl_idx] = updated }
+        }
+    } else {
+        let fresh: PriceLevel = PriceLevel {
+            price_ticks: order.price_ticks,
+            total_qty: order.remaining_qty,
+            order_count: 1,
+            head: node_idx,
+            tail: node_idx,
+        }
+        match order.side {
+            .Bid => { b.bids.insert_copy(lvl_idx, fresh) catch { _ => fail Error.InvariantViolation } }
+            .Ask => { b.asks.insert_copy(lvl_idx, fresh) catch { _ => fail Error.InvariantViolation } }
+        }
+    }
+    b.order_index.insert(order.order_id, node_idx)
+    b.total_resting = U128.checked_add_u64(b.total_resting, order.remaining_qty)?
+}
+
+/// Removes a known active node from its price level, removing the price level if empty.
+priv fn unlink_node(mut b: OrderBook, node_idx: u64) fails { Error } {
+    let order: RestingOrder = b.nodes[node_idx].order
+    let prev_idx: u64 = b.nodes[node_idx].prev
+    let next_idx: u64 = b.nodes[node_idx].next
+    let res: (u64, bool) = match order.side {
+        .Bid => find_level_index(b.bids, Side.Bid, order.price_ticks)
+        .Ask => find_level_index(b.asks, Side.Ask, order.price_ticks)
+    }
+    let lvl_idx: u64 = res.0
+    if !res.1 {
+        fail Error.InvariantViolation
+    }
+    let lvl: PriceLevel = match order.side {
+        .Bid => b.bids[lvl_idx]
+        .Ask => b.asks[lvl_idx]
+    }
+    if prev_idx != NO_NODE {
+        b.nodes[prev_idx].next = next_idx
+    }
+    if next_idx != NO_NODE {
+        b.nodes[next_idx].prev = prev_idx
+    }
+    let new_head: u64 = if lvl.head == node_idx { next_idx } else { lvl.head }
+    let new_tail: u64 = if lvl.tail == node_idx { prev_idx } else { lvl.tail }
+    let new_qty: u64 = lvl.total_qty.checked_sub(order.remaining_qty) catch { _ => fail Error.InvariantViolation }
+    let new_count: u64 = lvl.order_count.checked_sub(1) catch { _ => fail Error.InvariantViolation }
+    if new_count == 0 {
+        match order.side {
+            .Bid => { let _ = b.bids.remove_copy(lvl_idx) catch { _ => fail Error.InvariantViolation } }
+            .Ask => { let _ = b.asks.remove_copy(lvl_idx) catch { _ => fail Error.InvariantViolation } }
+        }
+    } else {
+        let updated: PriceLevel = PriceLevel {
+            price_ticks: lvl.price_ticks,
+            total_qty: new_qty,
+            order_count: new_count,
+            head: new_head,
+            tail: new_tail,
+        }
+        match order.side {
+            .Bid => { b.bids[lvl_idx] = updated }
+            .Ask => { b.asks[lvl_idx] = updated }
+        }
+    }
+    let _ = b.order_index.remove(order.order_id)
+    recycle_node(mut b, node_idx)
+}
+
+/// Pops the head order from the best opposite level (at back of `bids` or `asks`).
+priv fn pop_best_head(mut b: OrderBook, opp_side: Side) -> RestingOrder fails { Error } {
+    let lvl_idx: u64 = match opp_side {
+        .Bid => b.bids.len() - 1
+        .Ask => b.asks.len() - 1
+    }
+    let lvl: PriceLevel = match opp_side {
+        .Bid => b.bids[lvl_idx]
+        .Ask => b.asks[lvl_idx]
+    }
+    let head_idx: u64 = lvl.head
+    let order: RestingOrder = b.nodes[head_idx].order
+    let next_idx: u64 = b.nodes[head_idx].next
+    if next_idx != NO_NODE {
+        b.nodes[next_idx].prev = NO_NODE
+    }
+    let new_count: u64 = lvl.order_count - 1
+    let new_qty: u64 = lvl.total_qty - order.remaining_qty
+    if new_count == 0 {
+        match opp_side {
+            .Bid => { let _ = b.bids.pop() catch { _ => fail Error.InvariantViolation } }
+            .Ask => { let _ = b.asks.pop() catch { _ => fail Error.InvariantViolation } }
+        }
+    } else {
+        let updated: PriceLevel = PriceLevel {
+            price_ticks: lvl.price_ticks,
+            total_qty: new_qty,
+            order_count: new_count,
+            head: next_idx,
+            tail: lvl.tail,
+        }
+        match opp_side {
+            .Bid => { b.bids[lvl_idx] = updated }
+            .Ask => { b.asks[lvl_idx] = updated }
+        }
+    }
+    let _ = b.order_index.remove(order.order_id)
+    recycle_node(mut b, head_idx)
+    order
+}
+
+/// Checks upfront that adding `qty` at `price_ticks` on `side` will not overflow
+/// any level total, sequence number, or 128-bit cumulative total.
+priv fn precheck_overflow(b: OrderBook, side: Side, order_type: OrderType, price_ticks: u64, qty: u64, subtract_existing_qty: u64) fails { Error } {
+    let _ = U128.checked_add_u64(b.total_placed, qty)?
+    let max_seq_delta: u64 = b.order_index.len().checked_add(1) catch { _ => fail Error.Overflow }
+    let _ = b.next_seq.checked_add(max_seq_delta) catch { _ => fail Error.Overflow }
+    if order_type is .Limit {
+        let res: (u64, bool) = match side {
+            .Bid => find_level_index(b.bids, Side.Bid, price_ticks)
+            .Ask => find_level_index(b.asks, Side.Ask, price_ticks)
+        }
+        if res.1 {
+            let lvl: PriceLevel = match side {
+                .Bid => b.bids[res.0]
+                .Ask => b.asks[res.0]
+            }
+            let base_qty: u64 = lvl.total_qty - subtract_existing_qty
+            let _ = base_qty.checked_add(qty) catch { _ => fail Error.Overflow }
+        }
+    }
+}
+
+/// Executes matching and optional resting for an already-validated order request.
+priv fn execute_validated_order(mut b: OrderBook, req: OrderRequest, register_seen_id: bool, mut events: Vec<BookEvent>) fails { Error } {
+    if register_seen_id {
+        let _ = b.seen_ids.insert(req.order_id)
+    }
+    b.total_placed = U128.checked_add_u64(b.total_placed, req.qty)?
+
+    let opp_side: Side = match req.side {
+        .Bid => Side.Ask
+        .Ask => Side.Bid
+    }
+    let remaining: u64 = req.qty
+    let taker_stp_cancelled: bool = false
+
+    while remaining != 0 {
+        let opp_len: u64 = match opp_side {
+            .Bid => b.bids.len()
+            .Ask => b.asks.len()
+        }
+        if opp_len == 0 {
+            break
+        }
+        let lvl_idx: u64 = opp_len - 1
+        let lvl: PriceLevel = match opp_side {
+            .Bid => b.bids[lvl_idx]
+            .Ask => b.asks[lvl_idx]
+        }
+        if !price_crosses(req.side, req.order_type, req.price_ticks, lvl.price_ticks) {
+            break
+        }
+        let head_idx: u64 = lvl.head
+        let maker: RestingOrder = b.nodes[head_idx].order
+
+        let stp_action: StpPolicy = if maker.owner_id == req.owner_id { req.stp } else { StpPolicy.None }
+        match stp_action {
+            .CancelNewest => {
+                b.total_cancelled = U128.checked_add_u64(b.total_cancelled, remaining)?
+                events.push(BookEvent.StpCancelled {
+                    order_id: req.order_id,
+                    remaining_qty: remaining,
+                })
+                remaining = 0
+                taker_stp_cancelled = true
+            }
+            .CancelOldest => {
+                let killed: RestingOrder = pop_best_head(mut b, opp_side)?
+                b.total_resting = U128.checked_sub_u64(b.total_resting, killed.remaining_qty)?
+                b.total_cancelled = U128.checked_add_u64(b.total_cancelled, killed.remaining_qty)?
+                events.push(BookEvent.StpCancelled {
+                    order_id: killed.order_id,
+                    remaining_qty: killed.remaining_qty,
+                })
+            }
+            .CancelBoth => {
+                let killed: RestingOrder = pop_best_head(mut b, opp_side)?
+                b.total_resting = U128.checked_sub_u64(b.total_resting, killed.remaining_qty)?
+                b.total_cancelled = U128.checked_add_u64(b.total_cancelled, killed.remaining_qty)?
+                events.push(BookEvent.StpCancelled {
+                    order_id: killed.order_id,
+                    remaining_qty: killed.remaining_qty,
+                })
+                b.total_cancelled = U128.checked_add_u64(b.total_cancelled, remaining)?
+                events.push(BookEvent.StpCancelled {
+                    order_id: req.order_id,
+                    remaining_qty: remaining,
+                })
+                remaining = 0
+                taker_stp_cancelled = true
+            }
+            .None => {
+                let fill_qty: u64 = std.num.min(remaining, maker.remaining_qty)
+                b.next_seq = b.next_seq.checked_add(1) catch { _ => fail Error.Overflow }
+                let fill_seq: u64 = b.next_seq
+
+                b.total_traded = U128.checked_add_u64(b.total_traded, fill_qty)?
+                b.total_filled = U128.checked_add_u64(b.total_filled, fill_qty)?
+                b.total_filled = U128.checked_add_u64(b.total_filled, fill_qty)?
+                b.total_resting = U128.checked_sub_u64(b.total_resting, fill_qty)?
+
+                events.push(BookEvent.Filled(Fill {
+                    maker_order_id: maker.order_id,
+                    taker_order_id: req.order_id,
+                    maker_owner_id: maker.owner_id,
+                    taker_owner_id: req.owner_id,
+                    price_ticks: maker.price_ticks,
+                    qty: fill_qty,
+                    seq: fill_seq,
+                }))
+
+                if fill_qty == maker.remaining_qty {
+                    let _ = pop_best_head(mut b, opp_side)?
+                } else {
+                    b.nodes[head_idx].order.remaining_qty = maker.remaining_qty - fill_qty
+                    let updated: PriceLevel = PriceLevel {
+                        price_ticks: lvl.price_ticks,
+                        total_qty: lvl.total_qty - fill_qty,
+                        order_count: lvl.order_count,
+                        head: lvl.head,
+                        tail: lvl.tail,
+                    }
+                    match opp_side {
+                        .Bid => { b.bids[lvl_idx] = updated }
+                        .Ask => { b.asks[lvl_idx] = updated }
+                    }
+                }
+                remaining -= fill_qty
+            }
+        }
+    }
+
+    if remaining > 0 && !taker_stp_cancelled {
+        let can_rest: bool = (req.order_type is .Limit) && (req.tif is .Gtc | .PostOnly)
+        if can_rest {
+            b.next_seq = b.next_seq.checked_add(1) catch { _ => fail Error.Overflow }
+            let accept_seq: u64 = b.next_seq
+            let resting: RestingOrder = RestingOrder {
+                order_id: req.order_id,
+                owner_id: req.owner_id,
+                side: req.side,
+                price_ticks: req.price_ticks,
+                remaining_qty: remaining,
+                original_qty: req.qty,
+                seq: accept_seq,
+            }
+            insert_resting(mut b, resting, req.stp)?
+            events.push(BookEvent.Accepted {
+                order_id: req.order_id,
+                side: req.side,
+                price_ticks: req.price_ticks,
+                qty: remaining,
+                seq: accept_seq,
+            })
+        } else {
+            b.total_cancelled = U128.checked_add_u64(b.total_cancelled, remaining)?
+            events.push(BookEvent.Cancelled {
+                order_id: req.order_id,
+                remaining_qty: remaining,
+            })
+        }
+    }
+}
+
+/// Places a new order into the book, enforcing validation, TIF, STP, and exact price-time priority.
+pub fn OrderBook.place_order(mut b: OrderBook, req: OrderRequest) -> Vec<BookEvent> fails { Error } {
+    if req.order_id == 0 {
+        fail Error.ZeroOrderId
+    }
+    if req.qty == 0 {
+        fail Error.ZeroQty
+    }
+    match req.order_type {
+        .Limit => {
+            if req.price_ticks == 0 {
+                fail Error.ZeroPriceOnLimit
+            }
+        }
+        .Market => {
+            if req.price_ticks != 0 {
+                fail Error.InvalidPriceOnMarket
+            }
+        }
+    }
+    if b.seen_ids.contains(req.order_id) {
+        fail Error.DuplicateOrderId
+    }
+
+    // PostOnly atomic pre-check (never mutates book on rejection).
+    if req.tif is .PostOnly {
+        let reject: bool = match req.order_type {
+            .Market => true
+            .Limit => would_cross_spread(b, req.side, req.price_ticks)
+        }
+        if reject {
+            return [BookEvent.PostOnlyRejected { order_id: req.order_id }]
+        }
+    }
+
+    // FOK atomic pre-check (never mutates book on rejection).
+    if req.tif is .Fok {
+        if !can_fully_fill(b, req) {
+            return [BookEvent.FokRejected { order_id: req.order_id }]
+        }
+    }
+
+    precheck_overflow(b, req.side, req.order_type, req.price_ticks, req.qty, 0)?
+
+    let events: Vec<BookEvent> = Vec.with_capacity(4)
+    execute_validated_order(mut b, req, true, mut events)?
+    events
+}
+
+/// Cancels an active resting order by `order_id`.
+pub fn OrderBook.cancel_order(mut b: OrderBook, order_id: u64) -> BookEvent fails { Error } {
+    if order_id == 0 {
+        fail Error.ZeroOrderId
+    }
+    let node_idx: u64 = b.order_index.lookup(order_id) ?? fail Error.OrderNotFound
+    let order: RestingOrder = b.nodes[node_idx].order
+    unlink_node(mut b, node_idx)?
+    b.total_resting = U128.checked_sub_u64(b.total_resting, order.remaining_qty)?
+    b.total_cancelled = U128.checked_add_u64(b.total_cancelled, order.remaining_qty)?
+    BookEvent.Cancelled {
+        order_id,
+        remaining_qty: order.remaining_qty,
+    }
+}
+
+/// Modifies an active resting limit order.
+///
+/// - Same price and strictly smaller quantity: reduces quantity in place while preserving FIFO priority.
+/// - Same price and identical quantity: no-op preserving FIFO priority.
+/// - Different price or larger quantity: cancels and re-enters as a `Limit`/`Gtc` order at the back of
+///   priority (losing time priority and re-matching if crossing).
+pub fn OrderBook.modify_order(
+    mut b: OrderBook,
+    order_id: u64,
+    new_price_ticks: u64,
+    new_qty: u64,
+) -> Vec<BookEvent> fails { Error } {
+    if order_id == 0 {
+        fail Error.ZeroOrderId
+    }
+    if new_price_ticks == 0 {
+        fail Error.ZeroPriceOnLimit
+    }
+    if new_qty == 0 {
+        fail Error.ZeroQty
+    }
+    let node_idx: u64 = b.order_index.lookup(order_id) ?? fail Error.OrderNotFound
+    let existing: RestingOrder = b.nodes[node_idx].order
+    let stp: StpPolicy = b.nodes[node_idx].stp
+
+    // Same price, quantity reduction -> preserve exact FIFO time priority in place.
+    if new_price_ticks == existing.price_ticks && new_qty < existing.remaining_qty {
+        let delta: u64 = existing.remaining_qty - new_qty
+        let res: (u64, bool) = match existing.side {
+            .Bid => find_level_index(b.bids, Side.Bid, existing.price_ticks)
+            .Ask => find_level_index(b.asks, Side.Ask, existing.price_ticks)
+        }
+        if !res.1 {
+            fail Error.InvariantViolation
+        }
+        let lvl_idx: u64 = res.0
+        let lvl: PriceLevel = match existing.side {
+            .Bid => b.bids[lvl_idx]
+            .Ask => b.asks[lvl_idx]
+        }
+        let updated: PriceLevel = PriceLevel {
+            price_ticks: lvl.price_ticks,
+            total_qty: lvl.total_qty - delta,
+            order_count: lvl.order_count,
+            head: lvl.head,
+            tail: lvl.tail,
+        }
+        match existing.side {
+            .Bid => { b.bids[lvl_idx] = updated }
+            .Ask => { b.asks[lvl_idx] = updated }
+        }
+        b.nodes[node_idx].order.remaining_qty = new_qty
+        b.total_resting = U128.checked_sub_u64(b.total_resting, delta)?
+        b.total_cancelled = U128.checked_add_u64(b.total_cancelled, delta)?
+        return [BookEvent.Cancelled {
+            order_id,
+            remaining_qty: delta,
+        }]
+    }
+
+    // Same price, identical qty -> no-op.
+    if new_price_ticks == existing.price_ticks && new_qty == existing.remaining_qty {
+        return []
+    }
+
+    // Price change or quantity increase -> pre-check overflow before mutating, then cancel-replace.
+    let sub_existing: u64 = if new_price_ticks == existing.price_ticks { existing.remaining_qty } else { 0 }
+    precheck_overflow(b, existing.side, OrderType.Limit, new_price_ticks, new_qty, sub_existing)?
+
+    unlink_node(mut b, node_idx)?
+    b.total_resting = U128.checked_sub_u64(b.total_resting, existing.remaining_qty)?
+    b.total_cancelled = U128.checked_add_u64(b.total_cancelled, existing.remaining_qty)?
+
+    let events: Vec<BookEvent> = Vec.with_capacity(4)
+    events.push(BookEvent.Cancelled {
+        order_id,
+        remaining_qty: existing.remaining_qty,
+    })
+
+    let replacement: OrderRequest = OrderRequest {
+        order_id,
+        owner_id: existing.owner_id,
+        side: existing.side,
+        order_type: OrderType.Limit,
+        tif: TimeInForce.Gtc,
+        stp,
+        price_ticks: new_price_ticks,
+        qty: new_qty,
+    }
+    execute_validated_order(mut b, replacement, false, mut events)?
+    events
+}
+
+priv fn verify_side_levels(b: OrderBook, levels: Vec<PriceLevel>, side: Side) -> (u64, U128) fails { Error } {
+    let seen_orders: u64 = 0
+    let side_qty: U128 = U128_ZERO
+    let prev_price: u64 = 0
+    for i in 0..levels.len() {
+        let lvl: PriceLevel = levels[i]
+        if lvl.price_ticks == 0 || lvl.order_count == 0 {
+            fail Error.InvariantViolation
+        }
+        if i > 0 {
+            let ordered: bool = match side {
+                .Bid => lvl.price_ticks > prev_price
+                .Ask => lvl.price_ticks < prev_price
+            }
+            if !ordered {
+                fail Error.InvariantViolation
+            }
+        }
+        prev_price = lvl.price_ticks
+
+        // Walk FIFO queue and verify linkage, strict seq ordering, counts, and qty sum.
+        let cursor: u64 = lvl.head
+        let prev_node: u64 = NO_NODE
+        let prev_seq: u64 = 0
+        let walked_count: u64 = 0
+        let walked_qty: u64 = 0
+        while cursor != NO_NODE {
+            if cursor >= b.nodes.len() {
+                fail Error.InvariantViolation
+            }
+            let node: OrderNode = b.nodes[cursor]
+            if !node.alive || node.prev != prev_node {
+                fail Error.InvariantViolation
+            }
+            let o: RestingOrder = node.order
+            if o.side != side || o.price_ticks != lvl.price_ticks {
+                fail Error.InvariantViolation
+            }
+            if o.remaining_qty == 0 || o.remaining_qty > o.original_qty {
+                fail Error.InvariantViolation
+            }
+            if o.seq <= prev_seq {
+                fail Error.InvariantViolation
+            }
+            let .Some(indexed) = b.order_index.lookup(o.order_id) else {
+                fail Error.InvariantViolation
+            }
+            if indexed != cursor {
+                fail Error.InvariantViolation
+            }
+            walked_qty = walked_qty.checked_add(o.remaining_qty) catch { _ => fail Error.InvariantViolation }
+            walked_count += 1
+            prev_seq = o.seq
+            prev_node = cursor
+            cursor = node.next
+        }
+        if prev_node != lvl.tail || walked_count != lvl.order_count || walked_qty != lvl.total_qty {
+            fail Error.InvariantViolation
+        }
+        seen_orders += walked_count
+        side_qty = U128.checked_add_u64(side_qty, walked_qty)?
+    }
+    (seen_orders, side_qty)
+}
+
+/// Verifies all structural, priority, and quantity-conservation invariants of the order book:
+/// 1. Uncrossed spread (`best_bid < best_ask` when both sides are non-empty)
+/// 2. Strict price ordering on both sides, zero empty levels
+/// 3. Exact FIFO sequence ordering and doubly-linked queue integrity within every price level
+/// 4. Bijective `order_index` mapping across all active resting orders
+/// 5. Exact quantity conservation (`total_placed == total_filled + total_cancelled + total_resting`
+///    and `total_filled == 2 * total_traded`)
+pub fn OrderBook.verify_invariants(b: OrderBook) -> BookInvariants fails { Error } {
+    if !b.bids.is_empty() && !b.asks.is_empty() {
+        let best_b: u64 = b.bids[b.bids.len() - 1].price_ticks
+        let best_a: u64 = b.asks[b.asks.len() - 1].price_ticks
+        if best_b >= best_a {
+            fail Error.InvariantViolation
+        }
+    }
+
+    let bid_check: (u64, U128) = verify_side_levels(b, b.bids, Side.Bid)?
+    let ask_check: (u64, U128) = verify_side_levels(b, b.asks, Side.Ask)?
+
+    let total_active: u64 = bid_check.0 + ask_check.0
+    if total_active != b.order_index.len() {
+        fail Error.InvariantViolation
+    }
+
+    let summed_resting: U128 = U128.checked_add(bid_check.1, ask_check.1)?
+    if summed_resting != b.total_resting {
+        fail Error.InvariantViolation
+    }
+
+    let double_traded: U128 = U128.checked_add(b.total_traded, b.total_traded)?
+    if double_traded != b.total_filled {
+        fail Error.InvariantViolation
+    }
+
+    let filled_plus_cancelled: U128 = U128.checked_add(b.total_filled, b.total_cancelled)?
+    let accounted: U128 = U128.checked_add(filled_plus_cancelled, b.total_resting)?
+    if accounted != b.total_placed {
+        fail Error.InvariantViolation
+    }
+
+    BookInvariants {
+        resting_orders: total_active,
+        bid_levels: b.bids.len(),
+        ask_levels: b.asks.len(),
+        total_placed: b.total_placed,
+        total_filled: b.total_filled,
+        total_traded: b.total_traded,
+        total_cancelled: b.total_cancelled,
+        total_resting: b.total_resting,
+    }
+}

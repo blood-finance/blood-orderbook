@@ -1,0 +1,785 @@
+namespace blood_orderbook
+
+// =============================================================================
+// 1. U128 & Fill Notional Arithmetic Tests
+// =============================================================================
+
+test "U128 checked arithmetic and exact 128-bit Fill notional never overflow" {
+    assert U128.zero() == U128_ZERO
+    assert U128.from_u64(42) == U128.from_parts(0, 42)
+
+    // Carry from lo -> hi
+    let lo_max: U128 = U128.from_parts(0, std.u64.MAX)
+    assert U128.checked_add(lo_max, U128.from_u64(1))? == U128.from_parts(1, 0)
+    assert U128.checked_add_u64(lo_max, 1)? == U128.from_parts(1, 0)
+    assert U128.checked_add_u64(U128.from_parts(2, 10), 5)? == U128.from_parts(2, 15)
+    assert U128.checked_add_u64(U128.from_parts(2, 10), 0)? == U128.from_parts(2, 10)
+
+    // Overflow on hi directly and via carry
+    assert (try U128.checked_add(U128.from_parts(std.u64.MAX, 0), U128.from_parts(1, 0))) == .Err(Error.Overflow)
+    assert (try U128.checked_add(U128_MAX, U128.from_u64(1))) == .Err(Error.Overflow)
+    assert (try U128.checked_add_u64(U128_MAX, 1)) == .Err(Error.Overflow)
+
+    // Borrow on checked_sub_u64 and underflow rejection
+    assert U128.checked_sub_u64(U128.from_parts(1, 0), 1)? == lo_max
+    assert U128.checked_sub_u64(U128.from_parts(1, 5), 5)? == U128.from_parts(1, 0)
+    assert (try U128.checked_sub_u64(U128_ZERO, 1)) == .Err(Error.Overflow)
+    assert (try U128.checked_sub_u64(U128.from_parts(0, 4), 5)) == .Err(Error.Overflow)
+
+    // Exact widening multiplication: (2^64 - 1) * (2^64 - 1) = (2^64 - 2) * 2^64 + 1
+    let max_prod: U128 = U128.mul_u64(std.u64.MAX, std.u64.MAX)
+    assert max_prod == U128.from_parts(std.u64.MAX - 1, 1)
+
+    let f: Fill = Fill {
+        maker_order_id: 1,
+        taker_order_id: 2,
+        maker_owner_id: 10,
+        taker_owner_id: 20,
+        price_ticks: std.u64.MAX,
+        qty: std.u64.MAX,
+        seq: 1,
+    }
+    assert f.notional() == U128.from_parts(std.u64.MAX - 1, 1)
+}
+
+// =============================================================================
+// 2. Input Validation & Error Handling (Zero Mutation on Failure)
+// =============================================================================
+
+test "place_order, cancel_order, and modify_order reject invalid inputs without mutating book" {
+    let b: OrderBook = OrderBook.new()
+    assert b.best_bid().is_none()
+    assert b.best_ask().is_none()
+    assert b.order_count() == 0
+    assert b.bid_level_count() == 0
+    assert b.ask_level_count() == 0
+    assert b.last_seq() == 0
+    assert b.lookup_order(1).is_none()
+
+    assert (try b.place_order(OrderRequest.limit(0, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))) == .Err(Error.ZeroOrderId)
+    assert (try b.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 0, TimeInForce.Gtc, StpPolicy.None))) == .Err(Error.ZeroQty)
+    assert (try b.place_order(OrderRequest.limit(1, 1, Side.Bid, 0, 10, TimeInForce.Gtc, StpPolicy.None))) == .Err(Error.ZeroPriceOnLimit)
+    assert (try b.place_order(OrderRequest {
+        order_id: 1,
+        owner_id: 1,
+        side: Side.Bid,
+        order_type: OrderType.Market,
+        tif: TimeInForce.Ioc,
+        stp: StpPolicy.None,
+        price_ticks: 100,
+        qty: 10,
+    })) == .Err(Error.InvalidPriceOnMarket)
+
+    assert (try b.cancel_order(0)) == .Err(Error.ZeroOrderId)
+    assert (try b.cancel_order(99)) == .Err(Error.OrderNotFound)
+    assert (try b.modify_order(0, 100, 10)) == .Err(Error.ZeroOrderId)
+    assert (try b.modify_order(1, 0, 10)) == .Err(Error.ZeroPriceOnLimit)
+    assert (try b.modify_order(1, 100, 0)) == .Err(Error.ZeroQty)
+    assert (try b.modify_order(1, 100, 10)) == .Err(Error.OrderNotFound)
+
+    // Place valid order 1, then reject duplicate ID 1 even after cancel
+    let ev1: Vec<BookEvent> = b.place_order(OrderRequest.limit(1, 10, Side.Bid, 100, 50, TimeInForce.Gtc, StpPolicy.None))?
+    assert ev1 == [BookEvent.Accepted { order_id: 1, side: Side.Bid, price_ticks: 100, qty: 50, seq: 1 }]
+    assert (try b.place_order(OrderRequest.limit(1, 20, Side.Ask, 105, 10, TimeInForce.Gtc, StpPolicy.None))) == .Err(Error.DuplicateOrderId)
+    assert b.cancel_order(1)? == BookEvent.Cancelled { order_id: 1, remaining_qty: 50 }
+    assert (try b.place_order(OrderRequest.limit(1, 20, Side.Ask, 105, 10, TimeInForce.Gtc, StpPolicy.None))) == .Err(Error.DuplicateOrderId)
+    assert (try b.cancel_order(1)) == .Err(Error.OrderNotFound)
+
+    let inv: BookInvariants = b.verify_invariants()?
+    assert inv.resting_orders == 0
+    assert inv.total_placed == U128.from_u64(50)
+    assert inv.total_cancelled == U128.from_u64(50)
+}
+
+// =============================================================================
+// 3. Exact Price-Time Priority, Multi-Level Sweeps, and L2 Snapshots
+// =============================================================================
+
+test "price-time priority matches best price first and FIFO within each level on both sides" {
+    let b: OrderBook = OrderBook.new()
+    // Resting asks out of price order: 102, 100 (x2 FIFO), 101
+    let _ = b.place_order(OrderRequest.limit(1, 10, Side.Ask, 102, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(2, 11, Side.Ask, 100, 15, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(3, 12, Side.Ask, 100, 20, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(4, 13, Side.Ask, 101, 12, TimeInForce.Gtc, StpPolicy.None))?
+
+    // Resting bids out of price order: 95, 98 (x2 FIFO), 97
+    let _ = b.place_order(OrderRequest.limit(5, 20, Side.Bid, 95, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(6, 21, Side.Bid, 98, 8, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(7, 22, Side.Bid, 98, 12, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(8, 23, Side.Bid, 97, 25, TimeInForce.Gtc, StpPolicy.None))?
+
+    assert b.best_bid() == .Some(LevelSummary { price_ticks: 98, total_qty: 20, order_count: 2 })
+    assert b.best_ask() == .Some(LevelSummary { price_ticks: 100, total_qty: 35, order_count: 2 })
+    assert b.bid_level_count() == 3
+    assert b.ask_level_count() == 3
+
+    // L2 snapshot ordering & depth clamping
+    let snap0: L2Snapshot = b.l2_snapshot(0)
+    assert snap0.bids.is_empty() && snap0.asks.is_empty()
+    let snap2: L2Snapshot = b.l2_snapshot(2)
+    assert snap2.bids == [
+        LevelSummary { price_ticks: 98, total_qty: 20, order_count: 2 },
+        LevelSummary { price_ticks: 97, total_qty: 25, order_count: 1 },
+    ]
+    assert snap2.asks == [
+        LevelSummary { price_ticks: 100, total_qty: 35, order_count: 2 },
+        LevelSummary { price_ticks: 101, total_qty: 12, order_count: 1 },
+    ]
+    let snap_all: L2Snapshot = b.l2_snapshot(10)
+    assert snap_all.bids.len() == 3 && snap_all.asks.len() == 3
+    assert snap_all.bids[2].price_ticks == 95
+    assert snap_all.asks[2].price_ticks == 102
+
+    // Aggressive Bid @ 101 for qty 50 sweeps:
+    //   15 @ 100 (order 2), 20 @ 100 (order 3), 12 @ 101 (order 4), rests 3 @ 101!
+    let ev_buy: Vec<BookEvent> = b.place_order(OrderRequest.limit(9, 30, Side.Bid, 101, 50, TimeInForce.Gtc, StpPolicy.None))?
+    assert ev_buy == [
+        BookEvent.Filled(Fill { maker_order_id: 2, taker_order_id: 9, maker_owner_id: 11, taker_owner_id: 30, price_ticks: 100, qty: 15, seq: 9 }),
+        BookEvent.Filled(Fill { maker_order_id: 3, taker_order_id: 9, maker_owner_id: 12, taker_owner_id: 30, price_ticks: 100, qty: 20, seq: 10 }),
+        BookEvent.Filled(Fill { maker_order_id: 4, taker_order_id: 9, maker_owner_id: 13, taker_owner_id: 30, price_ticks: 101, qty: 12, seq: 11 }),
+        BookEvent.Accepted { order_id: 9, side: Side.Bid, price_ticks: 101, qty: 3, seq: 12 },
+    ]
+    assert b.best_bid() == .Some(LevelSummary { price_ticks: 101, total_qty: 3, order_count: 1 })
+    assert b.best_ask() == .Some(LevelSummary { price_ticks: 102, total_qty: 10, order_count: 1 })
+
+    let resting9: RestingOrder = b.lookup_order(9) ?? fail Error.OrderNotFound
+    assert resting9.remaining_qty == 3 && resting9.original_qty == 50 && resting9.seq == 12
+
+    // Aggressive Ask @ 97 for qty 30 sweeps:
+    //   3 @ 101 (order 9), 8 @ 98 (order 6), 12 @ 98 (order 7), partial 7 @ 97 (order 8)!
+    let ev_sell: Vec<BookEvent> = b.place_order(OrderRequest.limit(10, 31, Side.Ask, 97, 30, TimeInForce.Gtc, StpPolicy.None))?
+    assert ev_sell == [
+        BookEvent.Filled(Fill { maker_order_id: 9, taker_order_id: 10, maker_owner_id: 30, taker_owner_id: 31, price_ticks: 101, qty: 3, seq: 13 }),
+        BookEvent.Filled(Fill { maker_order_id: 6, taker_order_id: 10, maker_owner_id: 21, taker_owner_id: 31, price_ticks: 98, qty: 8, seq: 14 }),
+        BookEvent.Filled(Fill { maker_order_id: 7, taker_order_id: 10, maker_owner_id: 22, taker_owner_id: 31, price_ticks: 98, qty: 12, seq: 15 }),
+        BookEvent.Filled(Fill { maker_order_id: 8, taker_order_id: 10, maker_owner_id: 23, taker_owner_id: 31, price_ticks: 97, qty: 7, seq: 16 }),
+    ]
+    assert b.best_bid() == .Some(LevelSummary { price_ticks: 97, total_qty: 18, order_count: 1 })
+    assert b.best_ask() == .Some(LevelSummary { price_ticks: 102, total_qty: 10, order_count: 1 })
+    assert b.total_traded_qty() == U128.from_u64(77)
+    assert b.total_filled_qty() == U128.from_u64(154)
+
+    let inv: BookInvariants = b.verify_invariants()?
+    assert inv.resting_orders == 3
+    assert inv.total_resting == U128.from_u64(38)
+}
+
+// =============================================================================
+// 4. Market Orders, IOC, FOK (Atomic Reject), and PostOnly (Atomic Reject)
+// =============================================================================
+
+test "Market orders fill across all levels and cancel unfilled remainder" {
+    let b: OrderBook = OrderBook.new()
+    // Market on empty book -> immediately cancelled, never rests
+    let ev_empty: Vec<BookEvent> = b.place_order(OrderRequest.market(1, 1, Side.Bid, 25, TimeInForce.Gtc, StpPolicy.None))?
+    assert ev_empty == [BookEvent.Cancelled { order_id: 1, remaining_qty: 25 }]
+    assert b.order_count() == 0
+
+    let _ = b.place_order(OrderRequest.limit(2, 2, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(3, 2, Side.Ask, 150, 15, TimeInForce.Gtc, StpPolicy.None))?
+
+    let ev_mkt: Vec<BookEvent> = b.place_order(OrderRequest.market(4, 3, Side.Bid, 40, TimeInForce.Ioc, StpPolicy.None))?
+    assert ev_mkt == [
+        BookEvent.Filled(Fill { maker_order_id: 2, taker_order_id: 4, maker_owner_id: 2, taker_owner_id: 3, price_ticks: 100, qty: 10, seq: 3 }),
+        BookEvent.Filled(Fill { maker_order_id: 3, taker_order_id: 4, maker_owner_id: 2, taker_owner_id: 3, price_ticks: 150, qty: 15, seq: 4 }),
+        BookEvent.Cancelled { order_id: 4, remaining_qty: 15 },
+    ]
+    assert b.order_count() == 0
+    let _ = b.verify_invariants()?
+}
+
+test "IOC fills available crossing liquidity and cancels remainder without resting" {
+    let b: OrderBook = OrderBook.new()
+    let _ = b.place_order(OrderRequest.limit(1, 1, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(2, 1, Side.Ask, 105, 10, TimeInForce.Gtc, StpPolicy.None))?
+
+    // Non-crossing IOC cancels entirely
+    let ev_miss: Vec<BookEvent> = b.place_order(OrderRequest.limit(3, 2, Side.Bid, 99, 15, TimeInForce.Ioc, StpPolicy.None))?
+    assert ev_miss == [BookEvent.Cancelled { order_id: 3, remaining_qty: 15 }]
+
+    // Partial crossing IOC fills 10 @ 100 and cancels 7
+    let ev_part: Vec<BookEvent> = b.place_order(OrderRequest.limit(4, 2, Side.Bid, 102, 17, TimeInForce.Ioc, StpPolicy.None))?
+    assert ev_part == [
+        BookEvent.Filled(Fill { maker_order_id: 1, taker_order_id: 4, maker_owner_id: 1, taker_owner_id: 2, price_ticks: 100, qty: 10, seq: 3 }),
+        BookEvent.Cancelled { order_id: 4, remaining_qty: 7 },
+    ]
+    assert b.best_bid().is_none()
+    assert b.best_ask() == .Some(LevelSummary { price_ticks: 105, total_qty: 10, order_count: 1 })
+    let _ = b.verify_invariants()?
+}
+
+test "FOK strictly pre-checks without mutating book on failure and fills atomically on success" {
+    let b: OrderBook = OrderBook.new()
+    let _ = b.place_order(OrderRequest.limit(1, 1, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(2, 1, Side.Ask, 101, 15, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(3, 1, Side.Ask, 102, 20, TimeInForce.Gtc, StpPolicy.None))?
+
+    let snap_before: L2Snapshot = b.l2_snapshot(10)
+    let seq_before: u64 = b.last_seq()
+    let placed_before: U128 = b.total_placed_qty()
+    let cancelled_before: U128 = b.total_cancelled_qty()
+
+    // Short by 1 at limit 101 (available = 25, requested = 26) -> atomic reject, zero mutation!
+    let ev_rej1: Vec<BookEvent> = b.place_order(OrderRequest.limit(10, 2, Side.Bid, 101, 26, TimeInForce.Fok, StpPolicy.None))?
+    assert ev_rej1 == [BookEvent.FokRejected { order_id: 10 }]
+    assert b.l2_snapshot(10) == snap_before
+    assert b.last_seq() == seq_before
+    assert b.total_placed_qty() == placed_before
+    assert b.total_cancelled_qty() == cancelled_before
+
+    // Market FOK short by 1 (available = 45, requested = 46) -> atomic reject, zero mutation!
+    let ev_rej2: Vec<BookEvent> = b.place_order(OrderRequest.market(10, 2, Side.Bid, 46, TimeInForce.Fok, StpPolicy.None))?
+    assert ev_rej2 == [BookEvent.FokRejected { order_id: 10 }]
+    assert b.l2_snapshot(10) == snap_before
+    assert b.last_seq() == seq_before
+
+    // Exact 25 at limit 101 succeeds (reusing order_id 10 proves rejected FOK didn't mutate seen_ids!)
+    let ev_ok: Vec<BookEvent> = b.place_order(OrderRequest.limit(10, 2, Side.Bid, 101, 25, TimeInForce.Fok, StpPolicy.None))?
+    assert ev_ok == [
+        BookEvent.Filled(Fill { maker_order_id: 1, taker_order_id: 10, maker_owner_id: 1, taker_owner_id: 2, price_ticks: 100, qty: 10, seq: 4 }),
+        BookEvent.Filled(Fill { maker_order_id: 2, taker_order_id: 10, maker_owner_id: 1, taker_owner_id: 2, price_ticks: 101, qty: 15, seq: 5 }),
+    ]
+    assert b.best_ask() == .Some(LevelSummary { price_ticks: 102, total_qty: 20, order_count: 1 })
+
+    // Ask-side FOK against resting bids
+    let _ = b.place_order(OrderRequest.limit(11, 3, Side.Bid, 99, 12, TimeInForce.Gtc, StpPolicy.None))?
+    assert b.place_order(OrderRequest.limit(12, 4, Side.Ask, 99, 13, TimeInForce.Fok, StpPolicy.None))? == [BookEvent.FokRejected { order_id: 12 }]
+    let ev_ask_fok: Vec<BookEvent> = b.place_order(OrderRequest.limit(12, 4, Side.Ask, 99, 12, TimeInForce.Fok, StpPolicy.None))?
+    assert ev_ask_fok.len() == 1
+    assert b.best_bid().is_none()
+    let _ = b.verify_invariants()?
+}
+
+test "PostOnly rests passively when non-crossing and rejects atomically when touching or crossing" {
+    let b: OrderBook = OrderBook.new()
+    // Market PostOnly always rejects without mutating book
+    assert b.place_order(OrderRequest.market(1, 1, Side.Bid, 10, TimeInForce.PostOnly, StpPolicy.None))? == [BookEvent.PostOnlyRejected { order_id: 1 }]
+    assert b.last_seq() == 0 && b.total_placed_qty() == U128_ZERO
+
+    // Passive Bid & Ask on empty/uncrossed book rest cleanly (order_id 1 still free!)
+    let _ = b.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.PostOnly, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(2, 2, Side.Ask, 102, 10, TimeInForce.PostOnly, StpPolicy.None))?
+    let snap: L2Snapshot = b.l2_snapshot(10)
+    let seq_before: u64 = b.last_seq()
+
+    // Exact touch and deep cross rejected on both sides without mutation
+    assert b.place_order(OrderRequest.limit(3, 3, Side.Bid, 102, 5, TimeInForce.PostOnly, StpPolicy.None))? == [BookEvent.PostOnlyRejected { order_id: 3 }]
+    assert b.place_order(OrderRequest.limit(3, 3, Side.Bid, 105, 5, TimeInForce.PostOnly, StpPolicy.None))? == [BookEvent.PostOnlyRejected { order_id: 3 }]
+    assert b.place_order(OrderRequest.limit(3, 3, Side.Ask, 100, 5, TimeInForce.PostOnly, StpPolicy.None))? == [BookEvent.PostOnlyRejected { order_id: 3 }]
+    assert b.place_order(OrderRequest.limit(3, 3, Side.Ask, 95, 5, TimeInForce.PostOnly, StpPolicy.None))? == [BookEvent.PostOnlyRejected { order_id: 3 }]
+    assert b.l2_snapshot(10) == snap && b.last_seq() == seq_before
+
+    // Inside spread (101) succeeds
+    let ev_inside: Vec<BookEvent> = b.place_order(OrderRequest.limit(3, 3, Side.Bid, 101, 5, TimeInForce.PostOnly, StpPolicy.None))?
+    assert ev_inside == [BookEvent.Accepted { order_id: 3, side: Side.Bid, price_ticks: 101, qty: 5, seq: 3 }]
+    let _ = b.verify_invariants()?
+}
+
+// =============================================================================
+// 5. Self-Trade Prevention (None, CancelNewest, CancelOldest, CancelBoth + FOK)
+// =============================================================================
+
+test "STP policies CancelNewest, CancelOldest, CancelBoth, and None enforce exact behavior" {
+    // 5a. StpPolicy.None allows self-trade fill
+    let b0: OrderBook = OrderBook.new()
+    let _ = b0.place_order(OrderRequest.limit(1, 7, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let ev0: Vec<BookEvent> = b0.place_order(OrderRequest.limit(2, 7, Side.Bid, 100, 6, TimeInForce.Gtc, StpPolicy.None))?
+    assert ev0 == [BookEvent.Filled(Fill { maker_order_id: 1, taker_order_id: 2, maker_owner_id: 7, taker_owner_id: 7, price_ticks: 100, qty: 6, seq: 2 })]
+    let _ = b0.verify_invariants()?
+
+    // 5b. CancelNewest: fills non-self maker first, then cancels remaining incoming taker when hitting self maker
+    let b1: OrderBook = OrderBook.new()
+    let _ = b1.place_order(OrderRequest.limit(1, 99, Side.Ask, 100, 4, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b1.place_order(OrderRequest.limit(2, 7, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let ev1: Vec<BookEvent> = b1.place_order(OrderRequest.limit(3, 7, Side.Bid, 100, 12, TimeInForce.Gtc, StpPolicy.CancelNewest))?
+    assert ev1 == [
+        BookEvent.Filled(Fill { maker_order_id: 1, taker_order_id: 3, maker_owner_id: 99, taker_owner_id: 7, price_ticks: 100, qty: 4, seq: 3 }),
+        BookEvent.StpCancelled { order_id: 3, remaining_qty: 8 },
+    ]
+    assert b1.lookup_order(2).is_some()
+    assert b1.lookup_order(3).is_none()
+    let _ = b1.verify_invariants()?
+
+    // 5c. CancelOldest: cancels resting self maker, matches next non-self maker, rests remainder
+    let b2: OrderBook = OrderBook.new()
+    let _ = b2.place_order(OrderRequest.limit(1, 7, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b2.place_order(OrderRequest.limit(2, 99, Side.Ask, 100, 6, TimeInForce.Gtc, StpPolicy.None))?
+    let ev2: Vec<BookEvent> = b2.place_order(OrderRequest.limit(3, 7, Side.Bid, 100, 9, TimeInForce.Gtc, StpPolicy.CancelOldest))?
+    assert ev2 == [
+        BookEvent.StpCancelled { order_id: 1, remaining_qty: 10 },
+        BookEvent.Filled(Fill { maker_order_id: 2, taker_order_id: 3, maker_owner_id: 99, taker_owner_id: 7, price_ticks: 100, qty: 6, seq: 3 }),
+        BookEvent.Accepted { order_id: 3, side: Side.Bid, price_ticks: 100, qty: 3, seq: 4 },
+    ]
+    assert b2.lookup_order(1).is_none()
+    assert b2.best_bid() == .Some(LevelSummary { price_ticks: 100, total_qty: 3, order_count: 1 })
+    let _ = b2.verify_invariants()?
+
+    // 5d. CancelBoth: cancels resting self maker AND incoming taker
+    let b3: OrderBook = OrderBook.new()
+    let _ = b3.place_order(OrderRequest.limit(1, 7, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b3.place_order(OrderRequest.limit(2, 99, Side.Ask, 100, 5, TimeInForce.Gtc, StpPolicy.None))?
+    let ev3: Vec<BookEvent> = b3.place_order(OrderRequest.limit(3, 7, Side.Bid, 100, 8, TimeInForce.Gtc, StpPolicy.CancelBoth))?
+    assert ev3 == [
+        BookEvent.StpCancelled { order_id: 1, remaining_qty: 10 },
+        BookEvent.StpCancelled { order_id: 3, remaining_qty: 8 },
+    ]
+    assert b3.lookup_order(1).is_none()
+    assert b3.lookup_order(2).is_some()
+    assert b3.lookup_order(3).is_none()
+    let _ = b3.verify_invariants()?
+}
+
+test "FOK combined with STP policies pre-checks accurately without partial side effects" {
+    let b: OrderBook = OrderBook.new()
+    let _ = b.place_order(OrderRequest.limit(1, 7, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(2, 99, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+
+    // CancelNewest / CancelBoth hit order 1 first -> FOK rejects atomically, order 1 stays alive!
+    assert b.place_order(OrderRequest.limit(10, 7, Side.Bid, 100, 10, TimeInForce.Fok, StpPolicy.CancelNewest))? == [BookEvent.FokRejected { order_id: 10 }]
+    assert b.place_order(OrderRequest.limit(10, 7, Side.Bid, 100, 10, TimeInForce.Fok, StpPolicy.CancelBoth))? == [BookEvent.FokRejected { order_id: 10 }]
+    assert b.lookup_order(1).is_some() && b.lookup_order(2).is_some()
+
+    // CancelOldest with qty 11 > 10 non-self liquidity -> rejects atomically, order 1 STILL alive!
+    assert b.place_order(OrderRequest.limit(10, 7, Side.Bid, 100, 11, TimeInForce.Fok, StpPolicy.CancelOldest))? == [BookEvent.FokRejected { order_id: 10 }]
+    assert b.lookup_order(1).is_some()
+
+    // CancelOldest with qty 10 == 10 non-self liquidity -> cancels order 1 and fills order 2!
+    let ev: Vec<BookEvent> = b.place_order(OrderRequest.limit(10, 7, Side.Bid, 100, 10, TimeInForce.Fok, StpPolicy.CancelOldest))?
+    assert ev == [
+        BookEvent.StpCancelled { order_id: 1, remaining_qty: 10 },
+        BookEvent.Filled(Fill { maker_order_id: 2, taker_order_id: 10, maker_owner_id: 99, taker_owner_id: 7, price_ticks: 100, qty: 10, seq: 3 }),
+    ]
+    assert b.order_count() == 0
+
+    // FOK with StpPolicy.None counts self-liquidity
+    let _ = b.place_order(OrderRequest.limit(20, 7, Side.Bid, 100, 15, TimeInForce.Gtc, StpPolicy.None))?
+    let ev_self: Vec<BookEvent> = b.place_order(OrderRequest.limit(21, 7, Side.Ask, 100, 15, TimeInForce.Fok, StpPolicy.None))?
+    assert ev_self.len() == 1
+    assert b.order_count() == 0
+
+    // FOK + CancelNewest stops scanning once needed == 0 (both same-level and next-level trailing self orders!)
+    let _ = b.place_order(OrderRequest.limit(30, 99, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(31, 7, Side.Ask, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(32, 7, Side.Ask, 101, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let ev_stop1: Vec<BookEvent> = b.place_order(OrderRequest.limit(33, 7, Side.Bid, 101, 10, TimeInForce.Fok, StpPolicy.CancelNewest))?
+    assert ev_stop1 == [BookEvent.Filled(Fill { maker_order_id: 30, taker_order_id: 33, maker_owner_id: 99, taker_owner_id: 7, price_ticks: 100, qty: 10, seq: 9 })]
+    assert b.lookup_order(31).is_some() && b.lookup_order(32).is_some()
+
+    let _ = b.place_order(OrderRequest.limit(34, 99, Side.Ask, 99, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let ev_stop2: Vec<BookEvent> = b.place_order(OrderRequest.limit(35, 7, Side.Bid, 101, 10, TimeInForce.Fok, StpPolicy.CancelNewest))?
+    assert ev_stop2.len() == 1
+    let _ = b.verify_invariants()?
+}
+
+// =============================================================================
+// 6. Cancel & Modify Priority Preservation / Loss Rules
+// =============================================================================
+
+test "cancel_order unlinks head, middle, tail, and sole orders and recycles slots cleanly" {
+    let b: OrderBook = OrderBook.new()
+    let _ = b.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(2, 1, Side.Bid, 100, 20, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(3, 1, Side.Bid, 100, 30, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(4, 1, Side.Bid, 100, 40, TimeInForce.Gtc, StpPolicy.None))?
+
+    // Cancel middle (2), head (1), tail (4), then sole remaining (3)
+    assert b.cancel_order(2)? == BookEvent.Cancelled { order_id: 2, remaining_qty: 20 }
+    let _ = b.verify_invariants()?
+    assert b.cancel_order(1)? == BookEvent.Cancelled { order_id: 1, remaining_qty: 10 }
+    let _ = b.verify_invariants()?
+    assert b.cancel_order(4)? == BookEvent.Cancelled { order_id: 4, remaining_qty: 40 }
+    let _ = b.verify_invariants()?
+    assert b.best_bid() == .Some(LevelSummary { price_ticks: 100, total_qty: 30, order_count: 1 })
+    assert b.cancel_order(3)? == BookEvent.Cancelled { order_id: 3, remaining_qty: 30 }
+    assert b.bid_level_count() == 0 && b.best_bid().is_none()
+
+    // Placing new orders reuses recycled nodes cleanly
+    let _ = b.place_order(OrderRequest.limit(5, 1, Side.Ask, 105, 5, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(6, 1, Side.Ask, 105, 7, TimeInForce.Gtc, StpPolicy.None))?
+    assert b.cancel_order(5)? == BookEvent.Cancelled { order_id: 5, remaining_qty: 5 }
+    assert b.cancel_order(6)? == BookEvent.Cancelled { order_id: 6, remaining_qty: 7 }
+    assert b.ask_level_count() == 0
+    let _ = b.verify_invariants()?
+}
+
+test "modify_order preserves FIFO on qty reduction and loses priority on qty increase or price change" {
+    let b: OrderBook = OrderBook.new()
+    let _ = b.place_order(OrderRequest.limit(1, 10, Side.Bid, 100, 30, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b.place_order(OrderRequest.limit(2, 11, Side.Bid, 100, 20, TimeInForce.Gtc, StpPolicy.None))?
+
+    // No-op modify preserves seq and emits no events
+    let seq1: u64 = (b.lookup_order(1) ?? fail Error.OrderNotFound).seq
+    assert b.modify_order(1, 100, 30)?.is_empty()
+    assert (b.lookup_order(1) ?? fail Error.OrderNotFound).seq == seq1
+
+    // Quantity reduction: 30 -> 10 preserves FIFO priority (order 1 stays ahead of order 2!)
+    let ev_red: Vec<BookEvent> = b.modify_order(1, 100, 10)?
+    assert ev_red == [BookEvent.Cancelled { order_id: 1, remaining_qty: 20 }]
+    assert (b.lookup_order(1) ?? fail Error.OrderNotFound).seq == seq1
+    assert b.best_bid() == .Some(LevelSummary { price_ticks: 100, total_qty: 30, order_count: 2 })
+    let _ = b.verify_invariants()?
+
+    // Incoming ask of 10 fills order 1 FIRST (proving time priority was preserved!)
+    let ev_fill1: Vec<BookEvent> = b.place_order(OrderRequest.limit(3, 20, Side.Ask, 100, 10, TimeInForce.Ioc, StpPolicy.None))?
+    assert ev_fill1 == [BookEvent.Filled(Fill { maker_order_id: 1, taker_order_id: 3, maker_owner_id: 10, taker_owner_id: 20, price_ticks: 100, qty: 10, seq: 3 })]
+    assert b.lookup_order(1).is_none()
+    assert b.lookup_order(2).is_some()
+
+    // Add order 4 behind order 2 at 100; then INCREASE order 2's qty (20 -> 25): order 2 must lose priority behind order 4!
+    let _ = b.place_order(OrderRequest.limit(4, 12, Side.Bid, 100, 15, TimeInForce.Gtc, StpPolicy.None))?
+    let ev_inc: Vec<BookEvent> = b.modify_order(2, 100, 25)?
+    assert ev_inc == [
+        BookEvent.Cancelled { order_id: 2, remaining_qty: 20 },
+        BookEvent.Accepted { order_id: 2, side: Side.Bid, price_ticks: 100, qty: 25, seq: 5 },
+    ]
+    let _ = b.verify_invariants()?
+
+    // Incoming ask of 15 must fill order 4 FIRST (proving order 2 lost priority!)
+    let ev_fill4: Vec<BookEvent> = b.place_order(OrderRequest.limit(5, 20, Side.Ask, 100, 15, TimeInForce.Ioc, StpPolicy.None))?
+    assert ev_fill4 == [BookEvent.Filled(Fill { maker_order_id: 4, taker_order_id: 5, maker_owner_id: 12, taker_owner_id: 20, price_ticks: 100, qty: 15, seq: 6 })]
+    assert b.lookup_order(4).is_none()
+    assert b.lookup_order(2).is_some()
+
+    // Price change on Ask side that reduces qty (in-place Ask branch) and crosses resting Bid 2!
+    let _ = b.place_order(OrderRequest.limit(6, 30, Side.Ask, 105, 40, TimeInForce.Gtc, StpPolicy.None))?
+    let ev_ask_red: Vec<BookEvent> = b.modify_order(6, 105, 30)?
+    assert ev_ask_red == [BookEvent.Cancelled { order_id: 6, remaining_qty: 10 }]
+    let ev_cross: Vec<BookEvent> = b.modify_order(6, 100, 30)?
+    assert ev_cross == [
+        BookEvent.Cancelled { order_id: 6, remaining_qty: 30 },
+        BookEvent.Filled(Fill { maker_order_id: 2, taker_order_id: 6, maker_owner_id: 11, taker_owner_id: 30, price_ticks: 100, qty: 25, seq: 8 }),
+        BookEvent.Accepted { order_id: 6, side: Side.Ask, price_ticks: 100, qty: 5, seq: 9 },
+    ]
+    assert b.best_bid().is_none()
+    assert b.best_ask() == .Some(LevelSummary { price_ticks: 100, total_qty: 5, order_count: 1 })
+    let _ = b.verify_invariants()?
+}
+
+// =============================================================================
+// 7. Overflow Safety Tests (Zero Traps near u64.MAX & U128_MAX)
+// =============================================================================
+
+test "checked arithmetic rejects level qty, seq, and U128 overflows without mutating book" {
+    let b: OrderBook = OrderBook.new()
+    let big: u64 = std.u64.MAX - 5
+    let _ = b.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, big, TimeInForce.Gtc, StpPolicy.None))?
+    // Adding 6 at same level overflows u64 level total -> Error.Overflow, book unchanged!
+    assert (try b.place_order(OrderRequest.limit(2, 2, Side.Bid, 100, 6, TimeInForce.Gtc, StpPolicy.None))) == .Err(Error.Overflow)
+    assert b.order_count() == 1
+    assert b.best_bid() == .Some(LevelSummary { price_ticks: 100, total_qty: big, order_count: 1 })
+
+    // Adding 5 reaches exact u64.MAX without overflowing
+    let _ = b.place_order(OrderRequest.limit(2, 2, Side.Bid, 100, 5, TimeInForce.Gtc, StpPolicy.None))?
+    assert b.best_bid() == .Some(LevelSummary { price_ticks: 100, total_qty: std.u64.MAX, order_count: 2 })
+
+    // modify_order increasing order 2 from 5 -> 6 would overflow level total -> rejected without mutating!
+    assert (try b.modify_order(2, 100, 6)) == .Err(Error.Overflow)
+    assert b.order_count() == 2
+
+    // Full fill of u64.MAX ask against both bids exercises 2 * u64.MAX in U128 total_filled without trap!
+    let ev_huge: Vec<BookEvent> = b.place_order(OrderRequest.limit(3, 3, Side.Ask, 100, std.u64.MAX, TimeInForce.Ioc, StpPolicy.None))?
+    assert ev_huge.len() == 2
+    assert b.order_count() == 0
+    assert b.total_traded_qty() == U128.from_u64(std.u64.MAX)
+    assert b.total_filled_qty() == U128.from_parts(1, std.u64.MAX - 1)
+    let _ = b.verify_invariants()?
+
+    // Sequence overflow pre-check
+    let b_seq: OrderBook = OrderBook.new()
+    b_seq.next_seq = std.u64.MAX
+    assert (try b_seq.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))) == .Err(Error.Overflow)
+    assert b_seq.order_count() == 0
+
+    // Cumulative U128 total_placed overflow pre-check
+    let b_tot: OrderBook = OrderBook.new()
+    b_tot.total_placed = U128_MAX
+    assert (try b_tot.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 1, TimeInForce.Gtc, StpPolicy.None))) == .Err(Error.Overflow)
+    assert b_tot.order_count() == 0
+}
+
+// =============================================================================
+// 8. Deterministic Replay Identity
+// =============================================================================
+
+test "identical command streams replay to bit-for-bit identical events, snapshots, and invariants" {
+    let b1: OrderBook = OrderBook.new()
+    let b2: OrderBook = OrderBook.new()
+
+    let reqs: Vec<OrderRequest> = [
+        OrderRequest.limit(1, 1, Side.Bid, 99, 20, TimeInForce.Gtc, StpPolicy.None),
+        OrderRequest.limit(2, 2, Side.Bid, 100, 15, TimeInForce.Gtc, StpPolicy.None),
+        OrderRequest.limit(3, 3, Side.Ask, 101, 25, TimeInForce.Gtc, StpPolicy.CancelOldest),
+        OrderRequest.limit(4, 1, Side.Ask, 100, 10, TimeInForce.Ioc, StpPolicy.CancelNewest),
+        OrderRequest.limit(5, 2, Side.Bid, 101, 30, TimeInForce.Fok, StpPolicy.None),
+        OrderRequest.limit(6, 2, Side.Bid, 101, 25, TimeInForce.Fok, StpPolicy.None),
+        OrderRequest.limit(7, 3, Side.Ask, 100, 5, TimeInForce.PostOnly, StpPolicy.None),
+        OrderRequest.market(8, 4, Side.Ask, 12, TimeInForce.Ioc, StpPolicy.None),
+    ]
+
+    for i in 0..reqs.len() {
+        let e1: Vec<BookEvent> = b1.place_order(reqs[i])?
+        let e2: Vec<BookEvent> = b2.place_order(reqs[i])?
+        assert e1 == e2
+    }
+
+    assert b1.modify_order(1, 99, 8)? == b2.modify_order(1, 99, 8)?
+    assert b1.modify_order(1, 102, 15)? == b2.modify_order(1, 102, 15)?
+    assert b1.cancel_order(1)? == b2.cancel_order(1)?
+
+    assert b1.l2_snapshot(20) == b2.l2_snapshot(20)
+    assert b1.verify_invariants()? == b2.verify_invariants()?
+    assert b1.last_seq() == b2.last_seq()
+}
+
+// =============================================================================
+// 9. Fault-Injection Tests for verify_invariants()
+// =============================================================================
+
+test "verify_invariants catches crossed spread, ordering, empty level, FIFO, index, and conservation faults" {
+    // 9a. Crossed spread (best_bid >= best_ask)
+    let b_cross: OrderBook = OrderBook.new()
+    let _ = b_cross.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b_cross.place_order(OrderRequest.limit(2, 2, Side.Ask, 101, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_cross.bids[0].price_ticks = 101
+    b_cross.nodes[0].order.price_ticks = 101
+    assert (try b_cross.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // 9b. Zero-price level (consistent node price) and truly empty price level (order_count == 0, NO_NODE)
+    let b_zprice: OrderBook = OrderBook.new()
+    let _ = b_zprice.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_zprice.bids[0].price_ticks = 0
+    b_zprice.nodes[0].order.price_ticks = 0
+    assert (try b_zprice.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_empty: OrderBook = OrderBook.new()
+    b_empty.bids.push(PriceLevel {
+        price_ticks: 100,
+        total_qty: 0,
+        order_count: 0,
+        head: NO_NODE,
+        tail: NO_NODE,
+    })
+    assert (try b_empty.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // Out-of-bounds cursor (exact cursor == nodes.len() boundary)
+    let b_oob: OrderBook = OrderBook.new()
+    let _ = b_oob.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_oob.bids[0].head = b_oob.nodes.len()
+    assert (try b_oob.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // Wrong order side, wrong order price, zero remaining (with consistent totals), remaining > original (with consistent totals), zero seq
+    let b_wside: OrderBook = OrderBook.new()
+    let _ = b_wside.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_wside.nodes[0].order.side = Side.Ask
+    assert (try b_wside.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_wprice: OrderBook = OrderBook.new()
+    let _ = b_wprice.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_wprice.nodes[0].order.price_ticks = 99
+    assert (try b_wprice.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_zrem: OrderBook = OrderBook.new()
+    let _ = b_zrem.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_zrem.nodes[0].order.remaining_qty = 0
+    b_zrem.bids[0].total_qty = 0
+    b_zrem.total_resting = U128_ZERO
+    b_zrem.total_placed = U128_ZERO
+    assert (try b_zrem.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_gtorig: OrderBook = OrderBook.new()
+    let _ = b_gtorig.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_gtorig.nodes[0].order.remaining_qty = 11
+    b_gtorig.bids[0].total_qty = 11
+    b_gtorig.total_resting = U128.from_u64(11)
+    b_gtorig.total_placed = U128.from_u64(11)
+    assert (try b_gtorig.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_zseq: OrderBook = OrderBook.new()
+    let _ = b_zseq.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_zseq.nodes[0].order.seq = 0
+    assert (try b_zseq.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // Wrong order_index target, wrong lvl.tail, walked_count > lvl.order_count, and missing level on cancel/modify
+    let b_widx: OrderBook = OrderBook.new()
+    let _ = b_widx.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b_widx.place_order(OrderRequest.limit(2, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_widx.order_index.insert(1, 1)
+    assert (try b_widx.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_wtail: OrderBook = OrderBook.new()
+    let _ = b_wtail.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b_wtail.place_order(OrderRequest.limit(2, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_wtail.bids[0].tail = 0
+    assert (try b_wtail.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_wcnt: OrderBook = OrderBook.new()
+    let _ = b_wcnt.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b_wcnt.place_order(OrderRequest.limit(2, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_wcnt.bids[0].order_count = 1
+    assert (try b_wcnt.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_missc: OrderBook = OrderBook.new()
+    let _ = b_missc.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_missc.bids.clear()
+    assert (try b_missc.cancel_order(1)) == .Err(Error.InvariantViolation)
+    assert (try b_missc.modify_order(1, 100, 5)) == .Err(Error.InvariantViolation)
+
+    // 9c. Non-monotonic bid levels
+    let b_ord_bid: OrderBook = OrderBook.new()
+    let _ = b_ord_bid.place_order(OrderRequest.limit(1, 1, Side.Bid, 99, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b_ord_bid.place_order(OrderRequest.limit(2, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_ord_bid.bids[1].price_ticks = 99
+    b_ord_bid.nodes[1].order.price_ticks = 99
+    assert (try b_ord_bid.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // 9d. Non-monotonic ask levels
+    let b_ord_ask: OrderBook = OrderBook.new()
+    let _ = b_ord_ask.place_order(OrderRequest.limit(1, 1, Side.Ask, 102, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b_ord_ask.place_order(OrderRequest.limit(2, 1, Side.Ask, 101, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_ord_ask.asks[1].price_ticks = 102
+    b_ord_ask.nodes[1].order.price_ticks = 102
+    assert (try b_ord_ask.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // 9e. FIFO seq inversion within a price level
+    let b_fifo: OrderBook = OrderBook.new()
+    let _ = b_fifo.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b_fifo.place_order(OrderRequest.limit(2, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_fifo.nodes[1].order.seq = 1
+    assert (try b_fifo.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // 9f. Broken prev pointer & wrong tail
+    let b_link: OrderBook = OrderBook.new()
+    let _ = b_link.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    let _ = b_link.place_order(OrderRequest.limit(2, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_link.nodes[1].prev = NO_NODE
+    assert (try b_link.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // 9g. Level total_qty mismatch
+    let b_lqty: OrderBook = OrderBook.new()
+    let _ = b_lqty.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_lqty.bids[0].total_qty = 11
+    assert (try b_lqty.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // 9h. Extra stale entry in order_index
+    let b_idx: OrderBook = OrderBook.new()
+    let _ = b_idx.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_idx.order_index.insert(999, 0)
+    assert (try b_idx.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    // 9i. Quantity conservation mismatch (isolate summed_resting, double_traded, and total_placed independently!)
+    let b_cons1: OrderBook = OrderBook.new()
+    let _ = b_cons1.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_cons1.total_resting = U128.from_u64(9)
+    b_cons1.total_placed = U128.from_u64(9)
+    assert (try b_cons1.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_cons2: OrderBook = OrderBook.new()
+    let _ = b_cons2.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_cons2.total_filled = U128.from_u64(2)
+    b_cons2.total_placed = U128.from_u64(12)
+    assert (try b_cons2.verify_invariants()) == .Err(Error.InvariantViolation)
+
+    let b_cons3: OrderBook = OrderBook.new()
+    let _ = b_cons3.place_order(OrderRequest.limit(1, 1, Side.Bid, 100, 10, TimeInForce.Gtc, StpPolicy.None))?
+    b_cons3.total_placed = U128.from_u64(11)
+    assert (try b_cons3.verify_invariants()) == .Err(Error.InvariantViolation)
+}
+
+// =============================================================================
+// 10. Seeded Randomized Invariant / Fuzz Test
+// =============================================================================
+
+priv fn pick_side(v: u64) -> Side {
+    if v == 0 { Side.Bid } else { Side.Ask }
+}
+
+priv fn pick_tif(v: u64) -> TimeInForce {
+    match v {
+        0 => TimeInForce.Gtc
+        1 => TimeInForce.Ioc
+        2 => TimeInForce.Fok
+        _ => TimeInForce.PostOnly
+    }
+}
+
+priv fn pick_stp(v: u64) -> StpPolicy {
+    match v {
+        0 => StpPolicy.None
+        1 => StpPolicy.CancelNewest
+        2 => StpPolicy.CancelOldest
+        _ => StpPolicy.CancelBoth
+    }
+}
+
+test "seeded fuzz: randomized CLOB operations preserve all invariants after every op" (seed: u64, mut t: std.Tape) {
+    let b: OrderBook = OrderBook.new()
+    let replay: OrderBook = OrderBook.new()
+    let active_ids: Vec<u64> = []
+    let next_id: u64 = 1
+
+    for _ in 0..80 {
+        let op: u64 = t.pick(10)
+        if op < 6 || active_ids.is_empty() {
+            // Place Limit or Market order across all TIFs and STP policies
+            let oid: u64 = next_id
+            next_id += 1
+            let owner: u64 = t.pick(4) + 1
+            let side: Side = pick_side(t.pick(2))
+            let is_market: bool = t.pick(5) == 0
+            let tif: TimeInForce = pick_tif(t.pick(4))
+            let stp: StpPolicy = pick_stp(t.pick(4))
+            let qty: u64 = t.pick(40) + 1
+            let req: OrderRequest = if is_market {
+                OrderRequest.market(oid, owner, side, qty, tif, stp)
+            } else {
+                let price: u64 = 95 + t.pick(12)
+                OrderRequest.limit(oid, owner, side, price, qty, tif, stp)
+            }
+
+            let snap_before: L2Snapshot = b.l2_snapshot(20)
+            let seq_before: u64 = b.last_seq()
+            let ev1: Vec<BookEvent> = b.place_order(req)?
+            let ev2: Vec<BookEvent> = replay.place_order(req)?
+            assert ev1 == ev2
+
+            // Verify atomic zero-mutation on FokRejected / PostOnlyRejected
+            if ev1.len() == 1 {
+                if ev1[0] is .FokRejected { .. } | .PostOnlyRejected { .. } {
+                    assert b.l2_snapshot(20) == snap_before
+                    assert b.last_seq() == seq_before
+                }
+            }
+            if b.lookup_order(oid).is_some() {
+                active_ids.push(oid)
+            }
+        } else if op < 8 {
+            // Cancel an order (possibly already filled/cancelled)
+            let pick_i: u64 = t.pick(active_ids.len())
+            let oid: u64 = active_ids[pick_i]
+            let r1: Result<BookEvent, Error> = try b.cancel_order(oid)
+            let r2: Result<BookEvent, Error> = try replay.cancel_order(oid)
+            assert r1 == r2
+            let _ = active_ids.swap_remove(pick_i)?
+        } else {
+            // Modify an order (qty reduce, qty increase, or price shift)
+            let pick_i: u64 = t.pick(active_ids.len())
+            let oid: u64 = active_ids[pick_i]
+            let new_price: u64 = 95 + t.pick(12)
+            let new_qty: u64 = t.pick(40) + 1
+            let r1: Result<Vec<BookEvent>, Error> = try b.modify_order(oid, new_price, new_qty)
+            let r2: Result<Vec<BookEvent>, Error> = try replay.modify_order(oid, new_price, new_qty)
+            assert r1 == r2
+            if b.lookup_order(oid).is_none() {
+                let _ = active_ids.swap_remove(pick_i)?
+            }
+        }
+
+        // Check ALL invariants after EVERY SINGLE operation!
+        let inv1: BookInvariants = b.verify_invariants()?
+        let inv2: BookInvariants = replay.verify_invariants()?
+        assert inv1 == inv2
+    }
+    assert b.l2_snapshot(32) == replay.l2_snapshot(32)
+    assert seed < std.u64.MAX
+}
