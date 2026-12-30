@@ -2,7 +2,7 @@
 
 **A pure, deterministic, zero-capability (`caps: []`), zero-float integer-tick price-time priority Central Limit Order Book (CLOB) written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money trading venues yet.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production real-money trading venues yet.
 
 Declares **`caps: []`** in `package.blood` with zero production `needs { ... }` host services — keeping matching logic isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process`.
 
@@ -45,7 +45,7 @@ blood pkg add github:blood-finance/blood-orderbook@v0.1.0 --name blood_orderbook
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero IEEE-754 floats |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · 15/15 VM & `-O3` · `--guard=underflow` · `--asan` |
