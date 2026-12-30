@@ -1,10 +1,31 @@
-# `blood-orderbook`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-orderbook — Integer-tick price-time CLOB matching engine (Limit, Market, IOC, FOK, PostOnly, STP)" width="100%" />
+  </picture>
+</div>
 
-**A pure, deterministic, zero-capability (`caps: []`), zero-float integer-tick price-time priority Central Limit Order Book (CLOB) written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>Integer-tick price-time CLOB matching engine (Limit, Market, IOC, FOK, PostOnly, STP).</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production real-money trading venues yet.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-100.00%25-238636?style=flat-square" alt="Mutation kill rate 100.00%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Declares **`caps: []`** in `package.blood` with zero production `needs { ... }` host services — keeping matching logic isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process`.
+<p align="center">
+  <a href="#worked-demo-atomic-fok-pre-check-26-rejected---25-two-level-fill">Demo</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: Atomic FOK Pre-Check (26 Rejected -> 25 Two-Level Fill)
 
