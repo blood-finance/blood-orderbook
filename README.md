@@ -62,6 +62,25 @@ pub fn run_fok_demo() -> blood_orderbook.BookInvariants fails { blood_orderbook.
 blood pkg add github:blood-finance/blood-orderbook@v0.1.0 --name blood_orderbook
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_orderbook"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-orderbook"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_orderbook
+```
+
 > Star `blood-orderbook` to keep a zero-float CLOB with atomic FOK/PostOnly pre-checks, STP, and 100% mutation kill coverage on hand.
 
 ## Verification & Performance Scorecard
@@ -112,7 +131,7 @@ blood bench --samples 10 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
